@@ -17,10 +17,42 @@ jobs:
           persist-credentials: false
       - name: Extract visitor-only site
         run: |
-          unzip -tq public-guide.zip
-          mkdir site
-          unzip -q public-guide.zip -d site
-          test -f site/index.html
+          python3 - . site <<'PY'
+          #!/usr/bin/env python3
+          """Build-only extractor. Fails closed on missing/stale packages, extra members, or unsafe paths."""
+          from pathlib import Path,PurePosixPath
+          from zipfile import ZipFile
+          from hashlib import sha256
+          import json,sys,re,stat
+          root=Path(sys.argv[1] if len(sys.argv)>1 else '.').resolve();dest=Path(sys.argv[2] if len(sys.argv)>2 else 'site').resolve();assert not dest.exists()
+          def H(b):return sha256(b).hexdigest()
+          manifest=root/'public-guide-manifest.json';pnames={'public-guide-assets.zip','public-guide-pages.zip'}
+          if manifest.exists():
+           m=json.loads(manifest.read_text());assert m['format']==1 and re.fullmatch(r'[0-9a-f]{40}',m['source_sha']);assert set(m['packages'])==pnames
+           files=m['files'];seen=set(); total=0
+           for name,hash in m['packages'].items():
+            p=root/name;assert H(p.read_bytes())==hash
+            with ZipFile(p) as z:
+             assert z.testzip() is None
+             for i in z.infolist():
+              n=i.filename;path=PurePosixPath(n);assert n not in seen and n in files and not path.is_absolute() and '..' not in path.parts and '\\' not in n and not i.is_dir() and not stat.S_ISLNK(i.external_attr>>16)
+              assert path.parts[0] in {'assets','en','vi','ru','zh-Hans','zh-Hant','ja','ko','index.html','robots.txt','favicon.ico','favicon.svg','sitemap.xml','.nojekyll'}
+              assert not any(x.lower() in {'private','private-media','originals','credentials','feedback-records'} for x in path.parts)
+              assert (path.parts[0]=='assets')==(name=='public-guide-assets.zip')
+              data=z.read(i);assert H(data)==files[n];seen.add(n);total+=len(data);assert total<1_000_000_000
+              target=dest/path;assert target.resolve().is_relative_to(dest);target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(data)
+           assert seen==set(files) and (dest/'index.html').is_file() and (dest/'sitemap.xml').is_file() and all((dest/l/'index.html').is_file() for l in ('en','vi','ru','zh-Hans','zh-Hant','ja','ko'))
+           print(len(seen),'verified exact files from two parts; bytes',total)
+          else:
+           # Legacy fallback uses original archive only until first complete atomic migration.
+           assert not any((root/name).exists() for name in pnames)
+           with ZipFile(root/'public-guide.zip') as z:
+            assert z.testzip() is None
+            for i in z.infolist():
+             path=PurePosixPath(i.filename);assert not path.is_absolute() and '..' not in path.parts and not stat.S_ISLNK(i.external_attr>>16)
+            z.extractall(dest)
+           assert (dest/'index.html').is_file()
+          PY
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
